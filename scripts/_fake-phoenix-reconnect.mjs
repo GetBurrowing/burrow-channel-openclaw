@@ -1,0 +1,119 @@
+// Fake `phoenix` module for check-reconnect-resilience.mjs (task 01a252c9).
+//
+// Ported from the burrow-channel-claude-code reconnect-resilience test
+// (PR #33). Every FakeSocket is recorded in `sockets`; its onOpen/onClose/
+// onError callbacks are stored so a check can deliver those events by hand,
+// late, to a socket the client has already replaced.
+
+export const sockets = [];
+// Channel joins attempted across all sockets (see FakeChannel.join).
+export let joins = 0;
+
+export function resetJoins() {
+  joins = 0;
+}
+
+export function reset() {
+  sockets.length = 0;
+  joins = 0;
+  FakeSocket.closeOnDisconnect = false;
+  FakeSocket.openOnConnect = false;
+  FakeChannel.autoJoinOk = false;
+}
+
+export class FakePush {
+  constructor() {
+    this.handlers = {};
+  }
+  receive(kind, cb) {
+    this.handlers[kind] = cb;
+    return this;
+  }
+  trigger(kind, reason) {
+    this.handlers[kind]?.(reason);
+  }
+}
+
+export class FakeChannel {
+  // When set, every join is answered "ok" on a microtask, after the client
+  // has chained its `.receive()` handlers.
+  static autoJoinOk = false;
+
+  constructor(topic, params) {
+    this.topic = topic;
+    this.params = params;
+    this.joinPush = new FakePush();
+  }
+  on() {}
+  push() {
+    return new FakePush();
+  }
+  join() {
+    joins += 1;
+    const push = this.joinPush;
+    if (FakeChannel.autoJoinOk) queueMicrotask(() => push.trigger("ok"));
+    return push;
+  }
+  leave() {}
+}
+
+export class FakeSocket {
+  // Models phoenix's async teardown: `disconnect()` delivers this socket's
+  // own close callbacks on a later tick (phoenix `teardown` ->
+  // `waitForSocketClosed` -> `onConnClose`), i.e. after `connect()` has
+  // already installed the replacement socket.
+  static closeOnDisconnect = false;
+  // Models a server that accepts the WebSocket: `connect()` delivers open on
+  // a microtask.
+  static openOnConnect = false;
+
+  constructor(url, opts) {
+    this.url = url;
+    this.opts = opts;
+    this.createdAt = Date.now();
+    this.onOpenCbs = [];
+    this.onCloseCbs = [];
+    this.onErrorCbs = [];
+    this.connected = false;
+    this.lastChannel = null;
+    sockets.push(this);
+  }
+  channel(topic, params) {
+    this.lastChannel = new FakeChannel(topic, params);
+    return this.lastChannel;
+  }
+  onOpen(cb) {
+    this.onOpenCbs.push(cb);
+  }
+  onClose(cb) {
+    this.onCloseCbs.push(cb);
+  }
+  onError(cb) {
+    this.onErrorCbs.push(cb);
+  }
+  onMessage() {}
+  isConnected() {
+    return this.connected;
+  }
+  connect() {
+    this.connected = true;
+    if (FakeSocket.openOnConnect) queueMicrotask(() => this.deliverOpen());
+  }
+  disconnect() {
+    this.connected = false;
+    if (FakeSocket.closeOnDisconnect) {
+      setTimeout(() => this.deliverClose({ code: 1000, reason: "" }), 0);
+    }
+  }
+  deliverOpen() {
+    for (const cb of this.onOpenCbs) cb();
+  }
+  deliverClose(event = { code: 1006, reason: "" }) {
+    for (const cb of this.onCloseCbs) cb(event);
+  }
+  deliverError(err = new Error("synthetic socket error")) {
+    for (const cb of this.onErrorCbs) cb(err);
+  }
+}
+
+export { FakeSocket as Socket };
