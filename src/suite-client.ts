@@ -317,13 +317,33 @@ export class SuiteClient {
       // Disable Phoenix's built-in reconnect — we handle it ourselves
       reconnectAfterMs: () => 999999999,
     });
+    const socket = this.socket;
 
-    this.socket.onOpen(() => {
-      console.log(`[suite-client] Socket opened (attempt ${this.reconnectAttempts} resets to 0)`);
-      this.reconnectAttempts = 0;
+    socket.onOpen(() => {
+      // No backoff reset here: a socket that opens and is then refused (or
+      // never answers the join) must keep backing off. The reset lives in
+      // the join "ok" reply in joinChannel().
+      console.log(`[suite-client] Socket opened (reconnect attempt ${this.reconnectAttempts})`);
     });
 
-    this.socket.onClose((event: any) => {
+    socket.onClose((event: any) => {
+      // Identity guard: `connect()` disconnects the PREVIOUS socket, and
+      // phoenix delivers that socket's close asynchronously (phoenix
+      // `disconnect` -> `teardown` -> `waitForSocketClosed` -> `onConnClose`),
+      // i.e. after `connect()` has installed the replacement. An unguarded
+      // stale close schedules the next reconnect, whose own replaced socket
+      // closes late in turn, forever. `disconnect()` nulls `this.socket`, so
+      // a deliberate disconnect's late close fails this check too.
+      //
+      // No flag: a boolean (`stopped`, `reconnecting`, `replaced`) describes
+      // the CLIENT, not the socket that emitted the event. `connect()` sets
+      // `stopped = false` on its first line, so by the time the replaced
+      // socket's close arrives any client flag already reads the new
+      // session's state and the stale close would pass. Only comparing the
+      // emitting socket (held in this closure) with `this.socket` tells "my
+      // current socket died" apart from "a socket I already threw away
+      // finished closing".
+      if (this.socket !== socket) return;
       console.warn(`[suite-client] Socket closed — code: ${event?.code ?? "unknown"}, reason: ${event?.reason || "none"}, wasClean: ${event?.wasClean ?? "unknown"}`);
       if (!this.stopped) {
         this.handlers.onDisconnect();
@@ -331,14 +351,17 @@ export class SuiteClient {
       }
     });
 
-    this.socket.onError((error: any) => {
+    socket.onError((error: any) => {
+      // Same identity guard as onClose: an error from a replaced socket must
+      // not report a disconnect for the healthy replacement.
+      if (this.socket !== socket) return;
       console.error(`[suite-client] Socket error:`, error?.message || error);
       if (!this.stopped) {
         this.handlers.onDisconnect();
       }
     });
 
-    this.socket.connect();
+    socket.connect();
     this.joinChannel();
   }
 
@@ -541,12 +564,22 @@ export class SuiteClient {
       this.channel?.push("pong", { timestamp: new Date().toISOString() });
     });
 
-    this.channel
+    // Join replies are identity-guarded too, for the same reason as the
+    // socket callbacks (no flag): a reply for a channel that `connect()` has
+    // already left must not reset the backoff of the replacement session.
+    const channel = this.channel;
+    channel
       .join()
       .receive("ok", () => {
+        if (this.channel !== channel) return;
         console.log(`[suite-client] Joined ${topic}`);
+        // Join success, not socket open, is the real "we are back": reset
+        // the backoff here so a socket that opens and is refused keeps
+        // backing off.
+        this.reconnectAttempts = 0;
       })
       .receive("error", (reason: unknown) => {
+        if (this.channel !== channel) return;
         console.error(`[suite-client] Failed to join ${topic}:`, reason);
       });
   }
