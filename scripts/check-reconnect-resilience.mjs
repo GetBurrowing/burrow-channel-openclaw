@@ -243,6 +243,121 @@ const cases = [
       );
     },
   },
+
+  // ── Synchronous close inside disconnect() ─────────────────────────────
+  //
+  // Depending on the runtime's WebSocket, phoenix may fire the old socket's
+  // close INSIDE `disconnect()`. If `this.socket` still points at the old
+  // socket at that moment, the identity guard reads it as current and arms a
+  // reconnect. Ported from burrow-channel-claude-code 1d5b5e9. This client
+  // reconnects only from onClose (a socket error, a refused join and a join
+  // timeout do not reconnect here), so the error / refused / timeout cases
+  // assert the loop bound (at most one join, at most two sockets over 60 s)
+  // rather than exactly one reconnect.
+  {
+    name: "sync close: socket error with the old socket open does not start a reconnect loop",
+    async run({ client }) {
+      FakeSocket.closeSyncOnDisconnect = true;
+      client.connect();
+      sockets[0].deliverOpen();
+      joinOk(sockets[0]);
+      fake.resetJoins();
+      sockets[0].deliverError(new Error("half-open"));
+      await step(60000);
+      expect(
+        fake.joins <= 1 && sockets.length <= 2,
+        `joins over 60 s=${fake.joins} (want <= 1), sockets=${sockets.length} (want <= 2)`,
+      );
+    },
+  },
+  {
+    name: "sync close: refused join with the old socket open does not start a reconnect loop",
+    async run({ client }) {
+      FakeSocket.closeSyncOnDisconnect = true;
+      client.connect();
+      sockets[0].deliverOpen();
+      fake.resetJoins();
+      sockets[0].lastChannel.joinPush.trigger("error", { reason: "refused" });
+      FakeChannel.autoJoinOk = true;
+      await step(60000);
+      expect(
+        fake.joins <= 1 && sockets.length <= 2,
+        `joins over 60 s=${fake.joins} (want <= 1), sockets=${sockets.length} (want <= 2)`,
+      );
+    },
+  },
+  {
+    name: "sync close: one socket error (old socket open) yields at most one join over 60 s",
+    async run({ client }) {
+      FakeSocket.closeSyncOnDisconnect = true;
+      FakeChannel.autoJoinOk = true;
+      client.connect();
+      await flush();
+      fake.resetJoins();
+      sockets[0].deliverError(new Error("half-open"));
+      await step(60000);
+      expect(
+        fake.joins <= 1 && sockets.length <= 2,
+        `joins over 60 s=${fake.joins} (want <= 1), sockets=${sockets.length} (want <= 2)`,
+      );
+    },
+  },
+  {
+    name: "sync close: join timeout with the socket open yields at most one join over 60 s",
+    async run({ client }) {
+      FakeSocket.closeSyncOnDisconnect = true;
+      client.connect();
+      sockets[0].lastChannel.joinPush.trigger("timeout");
+      fake.resetJoins();
+      FakeChannel.autoJoinOk = true;
+      await step(60000);
+      expect(
+        fake.joins <= 1 && sockets.length <= 2,
+        `joins over 60 s=${fake.joins} (want <= 1), sockets=${sockets.length} (want <= 2)`,
+      );
+    },
+  },
+  {
+    name: "sync close: connect() over a live socket schedules nothing extra",
+    async run({ client }) {
+      FakeSocket.closeSyncOnDisconnect = true;
+      FakeChannel.autoJoinOk = true;
+      client.connect();
+      await flush();
+      fake.resetJoins();
+      // `stopped` is false and sockets[0] is open; its close fires in here.
+      client.connect();
+      await flush();
+      const closed = sockets[0].closed;
+      const timerArmed = client.reconnectTimer !== null;
+      await step(60000);
+      expect(
+        closed && !timerArmed && fake.joins === 1 && sockets.length === 2,
+        `old socket closed=${closed} (want true), reconnect timer armed=${timerArmed} (want false), ` +
+          `joins over 60 s=${fake.joins} (want 1), sockets=${sockets.length} (want 2)`,
+      );
+    },
+  },
+  {
+    name: "sync close: disconnect() fires the close inside the call and schedules nothing",
+    async run({ client, counts }) {
+      FakeSocket.closeSyncOnDisconnect = true;
+      FakeChannel.autoJoinOk = true;
+      client.connect();
+      await flush();
+      const before = counts.onDisconnect;
+      client.disconnect();
+      const closed = sockets[0].closed;
+      const timerArmed = client.reconnectTimer !== null;
+      const onDisconnectCalls = counts.onDisconnect - before;
+      await step(60000);
+      expect(
+        closed && !timerArmed && onDisconnectCalls === 0 && sockets.length === 1,
+        `old socket closed=${closed} (want true), reconnect timer armed=${timerArmed} (want false), ` +
+          `onDisconnect calls=${onDisconnectCalls} (want 0), sockets=${sockets.length} (want 1)`,
+      );
+    },
+  },
 ];
 
 let failures = 0;

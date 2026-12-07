@@ -296,15 +296,16 @@ export class SuiteClient {
   connect(): void {
     this.stopped = false;
 
-    // Clean up any existing connection first to prevent duplicate subscriptions
-    if (this.channel) {
-      try { this.channel.leave(); } catch {}
-      this.channel = null;
-    }
-    if (this.socket) {
-      try { this.socket.disconnect(); } catch {}
-      this.socket = null;
-    }
+    // Clean up any existing connection first to prevent duplicate
+    // subscriptions. Detach FIRST, then tear down: phoenix may deliver the
+    // old socket's close synchronously inside `disconnect()` (it does when
+    // the runtime's WebSocket closes synchronously, measured under Bun with
+    // phoenix 1.8.5) or on a later tick. If `this.socket` still pointed at
+    // the old socket while that close ran, the identity guard in onClose
+    // would read it as the current socket and re-arm a reconnect, which
+    // tears down the next session the same way: a join every backoff
+    // interval, forever.
+    this.detachAndTearDown();
 
     // Phoenix JS client needs a WebSocket implementation in Node.js
     (globalThis as any).WebSocket = WebSocket;
@@ -327,13 +328,15 @@ export class SuiteClient {
     });
 
     socket.onClose((event: any) => {
-      // Identity guard: `connect()` disconnects the PREVIOUS socket, and
-      // phoenix delivers that socket's close asynchronously (phoenix
-      // `disconnect` -> `teardown` -> `waitForSocketClosed` -> `onConnClose`),
-      // i.e. after `connect()` has installed the replacement. An unguarded
+      // Identity guard: `connect()` tears down the PREVIOUS socket, and its
+      // close can land synchronously inside `disconnect()` (depending on the
+      // runtime's WebSocket) or on a later tick (phoenix `disconnect` ->
+      // `teardown` -> `waitForSocketClosed` -> `onConnClose`). An unguarded
       // stale close schedules the next reconnect, whose own replaced socket
-      // closes late in turn, forever. `disconnect()` nulls `this.socket`, so
-      // a deliberate disconnect's late close fails this check too.
+      // closes in turn, forever. The guard covers both timings only because
+      // `detachAndTearDown()` clears `this.socket` before calling
+      // `disconnect()`; that also makes a deliberate disconnect's close fail
+      // this check.
       //
       // No flag: a boolean (`stopped`, `reconnecting`, `replaced`) describes
       // the CLIENT, not the socket that emitted the event. `connect()` sets
@@ -373,15 +376,21 @@ export class SuiteClient {
       this.reconnectTimer = null;
     }
 
-    if (this.channel) {
-      this.channel.leave();
-      this.channel = null;
-    }
+    this.detachAndTearDown();
+  }
 
-    if (this.socket) {
-      this.socket.disconnect();
-      this.socket = null;
-    }
+  /**
+   * Clear `this.channel` / `this.socket` BEFORE leaving / disconnecting the
+   * old ones, so any close or error they emit, synchronously inside the call
+   * or on a later tick, fails the identity guards in their handlers.
+   */
+  private detachAndTearDown(): void {
+    const oldChannel = this.channel;
+    const oldSocket = this.socket;
+    this.channel = null;
+    this.socket = null;
+    try { oldChannel?.leave(); } catch {}
+    try { oldSocket?.disconnect(); } catch {}
   }
 
   /**

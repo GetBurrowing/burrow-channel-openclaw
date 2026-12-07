@@ -18,6 +18,7 @@ export function reset() {
   joins = 0;
   FakeSocket.closeOnDisconnect = false;
   FakeSocket.openOnConnect = false;
+  FakeSocket.closeSyncOnDisconnect = false;
   FakeChannel.autoJoinOk = false;
 }
 
@@ -66,6 +67,11 @@ export class FakeSocket {
   // Models a server that accepts the WebSocket: `connect()` delivers open on
   // a microtask.
   static openOnConnect = false;
+  // Models phoenix where the WebSocket shim closes synchronously (measured
+  // under Bun with phoenix 1.8.5): `disconnect()` of an OPEN socket fires its
+  // close callbacks inside the call, before `disconnect()` returns. A socket
+  // that already closed (a server drop) emits no second close.
+  static closeSyncOnDisconnect = false;
 
   constructor(url, opts) {
     this.url = url;
@@ -75,6 +81,7 @@ export class FakeSocket {
     this.onCloseCbs = [];
     this.onErrorCbs = [];
     this.connected = false;
+    this.closed = false;
     this.lastChannel = null;
     sockets.push(this);
   }
@@ -101,6 +108,9 @@ export class FakeSocket {
   }
   disconnect() {
     this.connected = false;
+    if (FakeSocket.closeSyncOnDisconnect && !this.closed) {
+      this.deliverClose({ code: 1000, reason: "" });
+    }
     if (FakeSocket.closeOnDisconnect) {
       setTimeout(() => this.deliverClose({ code: 1000, reason: "" }), 0);
     }
@@ -109,6 +119,7 @@ export class FakeSocket {
     for (const cb of this.onOpenCbs) cb();
   }
   deliverClose(event = { code: 1006, reason: "" }) {
+    this.closed = true;
     for (const cb of this.onCloseCbs) cb(event);
   }
   deliverError(err = new Error("synthetic socket error")) {
