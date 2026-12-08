@@ -44,8 +44,15 @@ export class FakeChannel {
     this.topic = topic;
     this.params = params;
     this.joinPush = new FakePush();
+    this.bindings = {};
   }
-  on() {}
+  on(event, cb) {
+    (this.bindings[event] ||= []).push(cb);
+  }
+  // Deliver a channel event to the handlers registered with `on()`.
+  trigger(event, payload) {
+    for (const cb of this.bindings[event] || []) cb(payload);
+  }
   push() {
     return new FakePush();
   }
@@ -80,6 +87,7 @@ export class FakeSocket {
     this.onOpenCbs = [];
     this.onCloseCbs = [];
     this.onErrorCbs = [];
+    this.onMessageCbs = [];
     this.connected = false;
     this.closed = false;
     this.lastChannel = null;
@@ -98,7 +106,9 @@ export class FakeSocket {
   onError(cb) {
     this.onErrorCbs.push(cb);
   }
-  onMessage() {}
+  onMessage(cb) {
+    this.onMessageCbs.push(cb);
+  }
   isConnected() {
     return this.connected;
   }
@@ -118,9 +128,30 @@ export class FakeSocket {
   deliverOpen() {
     for (const cb of this.onOpenCbs) cb();
   }
+  // Models one inbound frame (a heartbeat reply, a push): phoenix runs its
+  // stateChangeCallbacks.message for every frame it decodes.
+  deliverMessage(msg = {}) {
+    for (const cb of this.onMessageCbs) cb(msg);
+  }
   deliverClose(event = { code: 1006, reason: "" }) {
+    // phoenix `isConnected()` (phoenix.mjs 1504) reads the conn readyState,
+    // which is CLOSED once the close event has fired.
+    this.connected = false;
     this.closed = true;
     for (const cb of this.onCloseCbs) cb(event);
+  }
+  // Models phoenix 1.8.5 `heartbeatTimeout()` (phoenix.mjs 1386-1397) on a
+  // stalled link: `triggerChanError()` (1479) errors every channel, then
+  // `teardown()` (1405-1428) calls `conn.close(1000)`. The ws stays CLOSING,
+  // so `waitForSocketClosed()` (1441-1447) gives up after its polls, no-ops
+  // `conn.onclose` / `conn.onerror` and sets `conn = null`; only phoenix's own
+  // reconnect timer is scheduled. `stateChangeCallbacks.close` and `.error`
+  // never run, so this delivers NO close and NO error callbacks, now or
+  // later. `isConnected()` reads false afterwards (conn is null).
+  simulateHeartbeatTimeout() {
+    this.lastChannel?.trigger("phx_error");
+    this.connected = false;
+    this.closed = true;
   }
   deliverError(err = new Error("synthetic socket error")) {
     for (const cb of this.onErrorCbs) cb(err);
