@@ -224,6 +224,31 @@ export function isUnknownToolError(err: unknown): boolean {
   return err instanceof Error && err.message.startsWith("unknown tool '");
 }
 
+// Dead-man watchdog: a healthy Phoenix socket carries traffic at least every
+// heartbeat interval (30s; heartbeat replies count), so prolonged total
+// silence means the connection is dead even if the client still believes it
+// is open (laptop sleep, NAT timeout, half-open TCP). The watchdog forces a
+// reconnect when the socket reports disconnected or has been silent past the
+// stale threshold. Mirrored from burrow-channel-claude-code.
+//
+// Why a watchdog, and not a hook on a phoenix callback:
+// (a) phoenix 1.8.5 fires neither the close nor the error callbacks on a
+//     heartbeat-timeout teardown. `heartbeatTimeout()` -> `teardown()` ->
+//     `waitForSocketClosed()` no-ops `conn.onclose` / `conn.onerror` before
+//     the stalled ws ever reports closed, then schedules only phoenix's own
+//     reconnect timer, which this client disables (phoenix.mjs 1386-1448).
+//     So the socket's onClose below can never be the detector; the socket
+//     just reads `isConnected() === false` from then on.
+// (b) Using `reconnectAfterMs` as a side-effect hook would couple the client
+//     to phoenix's private Timer call sites.
+// (c) `channel.onError` also fires for a server-side channel crash with the
+//     socket still open, where phoenix rejoins the channel by itself, so
+//     reconnecting there would change behaviour.
+// Detection latency is at most WATCHDOG_INTERVAL_MS after phoenix's teardown,
+// then the normal backoff via scheduleReconnect().
+const WATCHDOG_INTERVAL_MS = 30_000;
+const STALE_TRAFFIC_MS = 120_000;
+
 export class SuiteClient {
   private socket: Socket | null = null;
   private channel: any = null;
@@ -232,6 +257,8 @@ export class SuiteClient {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectAttempts: number = 0;
   private stopped: boolean = false;
+  private watchdogTimer: ReturnType<typeof setInterval> | null = null;
+  private lastTrafficAt = Date.now();
   private recentMessageIds = new Set<string>();
   private pendingToolCalls = new Map<string, { resolve: (value: any) => void; reject: (err: Error) => void }>();
 
@@ -319,8 +346,10 @@ export class SuiteClient {
       reconnectAfterMs: () => 999999999,
     });
     const socket = this.socket;
+    this.lastTrafficAt = Date.now();
 
     socket.onOpen(() => {
+      this.lastTrafficAt = Date.now();
       // No backoff reset here: a socket that opens and is then refused (or
       // never answers the join) must keep backing off. The reset lives in
       // the join "ok" reply in joinChannel().
@@ -364,6 +393,17 @@ export class SuiteClient {
       }
     });
 
+    // Heartbeat replies and channel events both land here; any traffic at
+    // all proves the connection is alive. Identity-guarded like the
+    // callbacks above, so a replaced socket's late frame cannot mask a silent
+    // current one. Defensive call: test shims may not implement onMessage.
+    (socket as any).onMessage?.(() => {
+      if (this.socket !== socket) return;
+      this.lastTrafficAt = Date.now();
+    });
+
+    this.startWatchdog();
+
     socket.connect();
     this.joinChannel();
   }
@@ -374,6 +414,10 @@ export class SuiteClient {
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
+    }
+    if (this.watchdogTimer) {
+      clearInterval(this.watchdogTimer);
+      this.watchdogTimer = null;
     }
 
     this.detachAndTearDown();
@@ -586,11 +630,31 @@ export class SuiteClient {
         // the backoff here so a socket that opens and is refused keeps
         // backing off.
         this.reconnectAttempts = 0;
+        this.lastTrafficAt = Date.now();
       })
       .receive("error", (reason: unknown) => {
         if (this.channel !== channel) return;
         console.error(`[suite-client] Failed to join ${topic}:`, reason);
       });
+  }
+
+  private startWatchdog(): void {
+    if (this.watchdogTimer) return;
+
+    this.watchdogTimer = setInterval(() => {
+      if (this.stopped || this.reconnectTimer) return;
+
+      const silentMs = Date.now() - this.lastTrafficAt;
+      const connected = (this.socket as any)?.isConnected?.() ?? false;
+
+      if (!connected || silentMs > STALE_TRAFFIC_MS) {
+        console.warn(
+          `[suite-client] watchdog: unhealthy (connected=${connected}, silent=${Math.round(silentMs / 1000)}s), forcing reconnect`,
+        );
+        this.handlers.onDisconnect();
+        this.scheduleReconnect();
+      }
+    }, WATCHDOG_INTERVAL_MS);
   }
 
   private scheduleReconnect(): void {

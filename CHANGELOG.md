@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.9.2
+
+- Fixed a runtime that went silent forever after a stalled link. When phoenix's heartbeat timed out (a network stall longer than the heartbeat interval), the client never reconnected: 1 connection and 1 join, then nothing, in a local real-phoenix smoke.
+- Root cause: phoenix 1.8.5 tears the socket down on a heartbeat timeout without running its close or error callbacks. `heartbeatTimeout()` -> `teardown()` -> `waitForSocketClosed()` no-ops `conn.onclose` / `conn.onerror` while the stalled ws is still CLOSING, then schedules only phoenix's own reconnect timer, which this client disables (`reconnectAfterMs` 999999999). The client's `onClose` never ran, so nothing called `scheduleReconnect()`. A half-open link that stays "connected" but carries no traffic had the same outcome.
+- Added a liveness watchdog, mirrored from burrow-channel-claude-code: every 30 s (`WATCHDOG_INTERVAL_MS`) it checks `isConnected()` and the time since the last traffic (`lastTrafficAt`, refreshed at connect, socket open, every inbound frame including heartbeat replies, and join `ok`). If the socket is disconnected or silent for more than 120 s (`STALE_TRAFFIC_MS`), it logs `watchdog: unhealthy (...)`, calls `onDisconnect()` and `scheduleReconnect()`. It skips when the client is stopped or a reconnect is already armed, and `disconnect()` clears it.
+- Unchanged: the identity guards and `detachAndTearDown()` from v0.9.1, `scheduleReconnect()` and its backoff, and the config defaults (`reconnectIntervalMs` 5000, `maxReconnectIntervalMs` 60000).
+- New check: `scripts/check-heartbeat-timeout.mjs` (`npm run test:heartbeat-timeout`), six cases (H1-H6) against the fake phoenix module, which gains `deliverMessage()` and `simulateHeartbeatTimeout()`.
+- Rollout: npm publishing for `burrow-channel-plugin` is still not configured (see v0.9.0), so runtimes get this fix only when burrow-cli's pin of this repo is moved to the merge commit and the host is updated and restarted. Moving that pin is a follow-up.
+
 ## v0.9.1
 
 - Fixed a reconnect loop on the runtime channel. After one server-side drop the client could rejoin about once a second indefinitely (59 joins in 60 s in the new check, against 1 expected).
